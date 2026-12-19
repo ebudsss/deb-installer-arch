@@ -72,6 +72,10 @@ pub struct ArchivePackage {
     pub description: Option<String>,
     /// Nama binari yang akan ditautkan ke `/usr/bin` (hanya portable).
     pub executables: Vec<String>,
+    /// Berkas ikon (`.svg`/`.png`) di dalam arsip beserta ukurannya.
+    icons: Vec<(String, u64)>,
+    /// Nilai `Icon=` dari berkas `.desktop` di arsip, untuk memilih ikon.
+    desktop_icon: Option<String>,
     compression: Compression,
 }
 
@@ -92,6 +96,7 @@ impl ArchivePackage {
         let mut archive = tar::Archive::new(&mut reader);
         let mut paths: Vec<(String, &'static str, u64, bool)> = Vec::new();
         let mut desktop_candidates: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut icons: Vec<(String, u64)> = Vec::new();
 
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -122,6 +127,14 @@ impl ArchivePackage {
                 let _ = entry.read_to_end(&mut buf);
                 desktop_candidates.push((trimmed.clone(), buf));
             }
+            let lower = trimmed.to_ascii_lowercase();
+            if label == "file"
+                && size > 0
+                && size <= 2 * 1024 * 1024
+                && (lower.ends_with(".png") || lower.ends_with(".svg"))
+            {
+                icons.push((trimmed.clone(), size));
+            }
             paths.push((trimmed, label, size, executable));
         }
 
@@ -139,6 +152,9 @@ impl ArchivePackage {
         let description = desktop_candidates
             .iter()
             .find_map(|(_, bytes)| desktop_field(bytes, "Comment"));
+        let desktop_icon = desktop_candidates
+            .iter()
+            .find_map(|(_, bytes)| desktop_field(bytes, "Icon"));
 
         let name = package_name_from_path(&path);
         let version = version_from_path(&path).unwrap_or_else(|| "1.0.0".to_string());
@@ -161,6 +177,8 @@ impl ArchivePackage {
                 .collect(),
             description,
             executables,
+            icons,
+            desktop_icon,
             compression,
         })
     }
@@ -267,6 +285,52 @@ impl ArchivePackage {
             &mut extraction.entries,
         )?;
 
+        // Arsip portable sering membawa ikon di dalam direktorinya, tetapi
+        // tidak memasangnya ke direktori tema ikon. Salin kandidat terbaik ke
+        // hicolor dan arahkan entri .desktop ke ikon itu.
+        let mut installed_icon: Option<String> = None;
+        if matches!(self.layout, ArchiveLayout::Portable { .. }) {
+            if let Some((icon_path, ext)) =
+                pick_icon(&self.icons, self.desktop_icon.as_deref(), &pkgname)
+            {
+                if let Some(bytes) =
+                    read_archive_member(&self.path, self.compression, &icon_path)?
+                {
+                    let (dir, extension) = if ext == "svg" {
+                        ("scalable", "svg")
+                    } else {
+                        ("256x256", "png")
+                    };
+                    let rel = format!("usr/share/icons/hicolor/{dir}/apps/{pkgname}.{extension}");
+                    if !extraction.entries.iter().any(|e| e.path == rel) {
+                        ensure_parent_dir(staging, &rel)?;
+                        write_metadata(staging, &rel, &bytes, &mut extraction.entries)?;
+                        notes.push(format!("ikon aplikasi diambil dari `{icon_path}`"));
+                    }
+                    installed_icon = Some(pkgname.clone());
+
+                    let desktops: Vec<String> = extraction
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            e.kind == MtreeKind::File
+                                && e.path.starts_with("usr/share/applications/")
+                                && e.path.ends_with(".desktop")
+                        })
+                        .map(|e| e.path.clone())
+                        .collect();
+                    for path in desktops {
+                        let full = staging.join(&path);
+                        if let Ok(content) = fs::read_to_string(&full) {
+                            if let Some(updated) = set_desktop_icon(&content, &pkgname) {
+                                rewrite_metadata(staging, &path, updated.as_bytes(), &mut extraction.entries)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Arsip jarang menyertakan berkas .desktop, sehingga paketnya tidak
         // muncul di menu aplikasi. Bila tidak ada, buat satu entri untuk
         // binari GUI yang paling mungkin.
@@ -283,6 +347,7 @@ impl ArchivePackage {
                         &exec,
                         self.description.as_deref(),
                         Some(&workdir),
+                        installed_icon.as_deref(),
                     );
                     let path = format!("usr/share/applications/{pkgname}.desktop");
                     ensure_parent_dir(staging, &path)?;
@@ -362,6 +427,151 @@ fn write_metadata(
         sha256: Some(format!("{:x}", Sha256::digest(content))),
         link: None,
     });
+    Ok(())
+}
+
+/// Membaca isi satu anggota arsip berdasarkan path relatifnya.
+fn read_archive_member(
+    path: &Path,
+    compression: Compression,
+    wanted: &str,
+) -> Result<Option<Vec<u8>>> {
+    let reader = decoder(path, compression)?;
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let raw = entry.path()?.to_string_lossy().to_string();
+        let trimmed = raw.trim_start_matches("./").trim_start_matches('/');
+        if trimmed == wanted && entry.header().entry_type().is_file() {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            return Ok(Some(buf));
+        }
+    }
+    Ok(None)
+}
+
+/// Memilih ikon terbaik dari kandidat di arsip: utamakan yang namanya cocok
+/// dengan aplikasi atau `Icon=` pada `.desktop`, berformat SVG/PNG.
+fn pick_icon(
+    icons: &[(String, u64)],
+    desktop_icon: Option<&str>,
+    pkgname: &str,
+) -> Option<(String, &'static str)> {
+    let base = pkgname.trim_end_matches("-deb").to_ascii_lowercase();
+    let desktop_icon = desktop_icon
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut best: Option<(i32, &str, &'static str)> = None;
+
+    for (path, size) in icons {
+        let lower = path.to_ascii_lowercase();
+        let ext = if lower.ends_with(".svg") {
+            "svg"
+        } else if lower.ends_with(".png") {
+            "png"
+        } else {
+            continue;
+        };
+        let file = lower.rsplit('/').next().unwrap_or(&lower);
+        let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+        let mut score = if ext == "svg" { 40 } else { 35 };
+
+        if !base.is_empty() && stem == base {
+            score += 100;
+        } else if !base.is_empty() && stem.contains(&base) {
+            score += 60;
+        }
+        if desktop_icon.as_deref() == Some(stem) {
+            score += 100;
+        }
+        if stem.contains("icon") || stem.contains("logo") {
+            score += 35;
+        }
+        if lower.contains("/icons/") || lower.contains("/icon/") {
+            score += 15;
+        }
+        if lower.contains("usage")
+            || lower.contains("screenshot")
+            || lower.contains("/theme/")
+            || lower.contains("favicon")
+        {
+            score -= 40;
+        }
+        if lower.contains("/webui/") {
+            score -= 10;
+        }
+        if ext == "png" {
+            if (16..=1024 * 1024).contains(size) {
+                score += 20;
+            }
+            if *size < 16 {
+                score -= 30;
+            }
+        }
+        if best.as_ref().is_none_or(|(current, ..)| score > *current) {
+            best = Some((score, path.as_str(), ext));
+        }
+    }
+
+    best.map(|(_, path, ext)| (path.to_string(), ext))
+}
+
+/// Mengganti atau menambahkan baris `Icon=` pada satu berkas `.desktop`.
+fn set_desktop_icon(content: &str, icon: &str) -> Option<String> {
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let entry_start = lines.iter().position(|l| l.trim() == "[Desktop Entry]")?;
+    let entry_end = lines
+        .iter()
+        .enumerate()
+        .skip(entry_start + 1)
+        .find(|(_, l)| l.trim_start().starts_with('['))
+        .map(|(i, _)| i)
+        .unwrap_or(lines.len());
+    let mut replaced = false;
+    for line in lines.iter_mut().take(entry_end).skip(entry_start + 1) {
+        if line.trim_start().starts_with("Icon=") {
+            *line = format!("Icon={icon}");
+            replaced = true;
+        }
+    }
+    if !replaced {
+        let insert_at = lines
+            .iter()
+            .enumerate()
+            .take(entry_end)
+            .find(|(_, l)| l.trim_start().starts_with("Exec="))
+            .map(|(i, _)| i + 1)
+            .unwrap_or(entry_start + 1);
+        lines.insert(insert_at, format!("Icon={icon}"));
+    }
+    let mut out = lines.join("\n");
+    if content.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Menimpa berkas yang sudah ada di staging dan memperbarui entri `.MTREE`.
+fn rewrite_metadata(
+    staging: &Path,
+    name: &str,
+    content: &[u8],
+    entries: &mut [MtreeEntry],
+) -> Result<()> {
+    use md5::Md5;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(staging.join(name), content)?;
+    let mode = 0o644;
+    fs::set_permissions(staging.join(name), fs::Permissions::from_mode(mode))?;
+    if let Some(entry) = entries.iter_mut().find(|e| e.path == name) {
+        entry.size = content.len() as u64;
+        entry.mode = mode;
+        entry.md5 = Some(format!("{:x}", Md5::digest(content)));
+        entry.sha256 = Some(format!("{:x}", Sha256::digest(content)));
+    }
     Ok(())
 }
 
@@ -643,6 +853,7 @@ fn render_desktop_entry(
     exec: &str,
     comment: Option<&str>,
     workdir: Option<&str>,
+    icon: Option<&str>,
 ) -> String {
     let mut display = pkgname.trim_end_matches("-deb").replace(['-', '_'], " ");
     if let Some(first) = display.get_mut(0..1) {
@@ -653,6 +864,7 @@ fn render_desktop_entry(
     let path_line = workdir
         .map(|dir| format!("Path={dir}\n"))
         .unwrap_or_default();
+    let icon = icon.unwrap_or("application-x-executable");
     format!(
         "[Desktop Entry]\n\
 Type=Application\n\
@@ -660,7 +872,7 @@ Name={display}\n\
 Comment={comment}\n\
 Exec={exec}\n\
 {path_line}\
-Icon=application-x-executable\n\
+Icon={icon}\n\
 Terminal={terminal}\n\
 Categories=Utility;\n\
 X-DebInstaller-Generated=true\n"
@@ -800,7 +1012,7 @@ mod tests {
         // Hanya skrip: pakai yang pertama, dan entri menandai Terminal=true.
         let executables = vec!["tool.sh".to_string()];
         assert_eq!(desktop_executable(&executables).as_deref(), Some("tool.sh"));
-        assert!(render_desktop_entry("tool-deb", "tool.sh", None, None).contains("Terminal=true"));
+        assert!(render_desktop_entry("tool-deb", "tool.sh", None, None, None).contains("Terminal=true"));
 
         assert_eq!(desktop_executable(&[]), None);
     }
@@ -812,17 +1024,88 @@ mod tests {
             "my-app",
             Some("Does things"),
             Some("/opt/my-app-deb"),
+            Some("my-app-deb"),
         );
         assert!(entry.contains("Name=My app\n"));
         assert!(entry.contains("Exec=my-app\n"));
         assert!(entry.contains("Comment=Does things\n"));
         assert!(entry.contains("Path=/opt/my-app-deb\n"));
+        assert!(entry.contains("Icon=my-app-deb\n"));
         assert!(entry.contains("Terminal=false\n"));
         assert!(entry.contains("X-DebInstaller-Generated=true\n"));
 
-        // Tanpa workdir, kunci Path tidak ditulis.
-        let entry = render_desktop_entry("x-deb", "x", None, None);
+        // Tanpa workdir, kunci Path tidak ditulis; tanpa ikon, pakai ikon umum.
+        let entry = render_desktop_entry("x-deb", "x", None, None, None);
         assert!(!entry.contains("Path="));
+        assert!(entry.contains("Icon=application-x-executable\n"));
+    }
+
+    #[test]
+    fn picks_best_icon_and_updates_desktop_entry() {
+        let icons = vec![
+            ("app/theme/menu.png".to_string(), 1200),
+            ("app/assets/usage.png".to_string(), 20_000),
+            ("app/assets/satty.svg".to_string(), 4000),
+            ("app/WebUI/static/img/VentoyLogo.png".to_string(), 30_000),
+        ];
+        assert_eq!(
+            pick_icon(&icons, Some("satty"), "satty-deb"),
+            Some(("app/assets/satty.svg".to_string(), "svg"))
+        );
+        assert_eq!(
+            pick_icon(&icons[3..], None, "ventoy-deb"),
+            Some(("app/WebUI/static/img/VentoyLogo.png".to_string(), "png"))
+        );
+        assert_eq!(pick_icon(&[], None, "rustyard-deb"), None);
+
+        let desktop = "[Desktop Entry]\nType=Application\nName=App\nIcon=old\nExec=app\n";
+        let updated = set_desktop_icon(desktop, "app-deb").unwrap();
+        assert!(updated.contains("Icon=app-deb\n"));
+        assert!(!updated.contains("Icon=old"));
+
+        let desktop = "[Desktop Entry]\nType=Application\nName=App\nExec=app\n";
+        let updated = set_desktop_icon(desktop, "app-deb").unwrap();
+        assert!(updated.contains("Icon=app-deb\n"));
+    }
+
+    #[test]
+    fn build_installs_archive_icon_and_updates_desktop_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("demo-v1.2.3-linux-x64.tar.gz");
+        {
+            use std::io::Write as _;
+            let file = fs::File::create(&archive_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut add = |path: &str, bytes: &[u8], mode: u32| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(mode);
+                header.set_cksum();
+                builder.append_data(&mut header, path, bytes).unwrap();
+            };
+            add("demo/demo", b"#!/bin/sh\n", 0o755);
+            add(
+                "demo/demo.desktop",
+                b"[Desktop Entry]\nType=Application\nName=Demo\nIcon=demo\nExec=demo\n",
+                0o644,
+            );
+            add("demo/assets/demo.svg", b"<svg/>", 0o644);
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let staging = dir.path().join("staging");
+        let output = dir.path().join("out");
+        let pkg = ArchivePackage::open(&archive_path).unwrap();
+        let mut options = BuildOptions::new(&staging, &output);
+        options.compression_level = 1;
+        pkg.build(&options).unwrap();
+
+        let icon = staging.join("usr/share/icons/hicolor/scalable/apps/demo-deb.svg");
+        assert!(icon.is_file());
+        let desktop =
+            fs::read_to_string(staging.join("usr/share/applications/demo.desktop")).unwrap();
+        assert!(desktop.contains("Icon=demo-deb\n"));
     }
 
     #[test]
