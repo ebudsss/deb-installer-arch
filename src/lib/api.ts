@@ -138,6 +138,8 @@ export interface InstallRecord {
   deb_version: string;
   deb_path: string;
   deb_sha256: string;
+  /** URL sumber .deb asli (jika ada). */
+  source_url: string | null;
   pkgname: string;
   pkgver: string;
   package_path: string;
@@ -163,6 +165,26 @@ export interface Settings {
   keep_packages: boolean;
   check_aur: boolean;
   custom_mapping: string;
+  repository_url: string | null;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string | null;
+  release_url: string | null;
+  release_name: string | null;
+  released_at: string | null;
+  update_available: boolean;
+  error: string | null;
+}
+
+export interface PackageUpdateInfo {
+  pkgname: string;
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  error: string | null;
 }
 
 export interface Progress {
@@ -183,6 +205,12 @@ export const api = {
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   refreshFileDb: () => invoke<boolean>("refresh_file_db"),
   deleteRecord: (pkgname: string) => invoke<void>("delete_record", { pkgname }),
+  checkUpdate: (currentVersion: string, releaseUrl?: string | null) =>
+    invoke<UpdateInfo>("check_update", { currentVersion, releaseUrl }),
+  checkPackageUpdates: (packages: string[]) =>
+    invoke<PackageUpdateInfo[]>("check_package_updates", { packages }),
+  updateSourceUrl: (pkgname: string, sourceUrl: string | null) =>
+    invoke<void>("update_source_url", { pkgname, sourceUrl }),
 };
 
 export function formatBytes(bytes: number): string {

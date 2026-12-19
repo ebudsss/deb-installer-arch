@@ -1,10 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type Settings as SettingsModel } from "../lib/api";
+import { api, type Settings as SettingsModel, type UpdateInfo } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../components/toast";
 import { Banner, Button, Card, Pill, Spinner } from "../components/ui";
-import { IconCheck, IconFolder, IconGlobe, IconRefresh, IconShield } from "../components/icons";
+import { IconCheck, IconFolder, IconGlobe, IconRefresh, IconShield, IconUpdate } from "../components/icons";
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -82,6 +82,8 @@ export function SettingsPage({
   const toast = useToast();
   const [draft, setDraft] = useState<SettingsModel>(settings);
   const [refreshing, setRefreshing] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   useEffect(() => {
     setDraft(settings);
@@ -123,6 +125,45 @@ export function SettingsPage({
       onError(String(e));
     } finally {
       setRefreshing(false);
+    }
+  }
+
+  async function runUpdateCheck() {
+    if (!draft.repository_url?.trim()) {
+      setUpdateInfo({
+        current_version: "0.1.0",
+        latest_version: null,
+        release_url: null,
+        release_name: null,
+        released_at: null,
+        update_available: false,
+        error: t("settings.update.emptyUrl"),
+      });
+      return;
+    }
+    setCheckingUpdate(true);
+    setUpdateInfo(null);
+    try {
+      const result = await api.checkUpdate("0.1.0", draft.repository_url || null);
+      setUpdateInfo(result);
+      if (!result.update_available && !result.error) {
+        toast.success(t("settings.update.noUpdateToast"));
+      } else if (result.update_available) {
+        toast.success(t("settings.update.updateAvailableToast"));
+      }
+    } catch (e) {
+      setUpdateInfo({
+        current_version: "0.1.0",
+        latest_version: null,
+        release_url: null,
+        release_name: null,
+        released_at: null,
+        update_available: false,
+        error: String(e),
+      });
+      onError(String(e));
+    } finally {
+      setCheckingUpdate(false);
     }
   }
 
@@ -243,6 +284,75 @@ export function SettingsPage({
             github.com/ebudsss/deb-installer-arch
           </a>
         </Row>
+      </Section>
+
+      <Section title={t("settings.section.update")}>
+        <Row
+          label={t("settings.update.repositoryLabel")}
+          hint={t("settings.update.repositoryHint")}
+        >
+          <input
+            type="url"
+            value={draft.repository_url ?? ""}
+            onChange={(e) => setDraft((prev) => ({ ...prev, repository_url: e.target.value }))}
+            placeholder={t("settings.update.repositoryPlaceholder")}
+            className="w-full max-w-[22rem] rounded-lg border border-[var(--border)] bg-[var(--bg-2)] px-3 py-2 text-[13px] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none"
+          />
+        </Row>
+
+        <div className="flex items-center gap-2 px-3.5 py-3">
+          <Button
+            variant="primary"
+            size="md"
+            disabled={!draft.repository_url?.trim() || checkingUpdate}
+            onClick={runUpdateCheck}
+          >
+            {checkingUpdate ? <Spinner size={13} /> : <IconUpdate size={14} />}
+            <span>{checkingUpdate ? t("settings.update.checking") : t("settings.update.checkButton")}</span>
+          </Button>
+
+          {updateInfo && (
+            <Banner
+              tone={updateInfo.error ? "error" : updateInfo.update_available ? "success" : "info"}
+              title={
+                updateInfo.error
+                  ? t("settings.update.errorTitle")
+                  : updateInfo.update_available
+                    ? t("settings.update.updateAvailable")
+                    : t("settings.update.noUpdate")
+              }
+            >
+              <div className="flex flex-col gap-1 text-[13px] leading-relaxed">
+                <p className="flex items-center gap-1.5">
+                  <strong>{t("settings.update.currentVersion")}:</strong> {updateInfo.current_version}
+                </p>
+                <p className="flex items-center gap-1.5">
+                  <strong>{t("settings.update.latestVersion")}:</strong> {updateInfo.latest_version ?? "—"}
+                </p>
+                {updateInfo.released_at && (
+                  <p>
+                    <span className="text-[var(--faint)]">{t("settings.update.releasedAt")}:</span>{" "}
+                    {updateInfo.released_at}
+                  </p>
+                )}
+                {updateInfo.error && (
+                  <p className="text-[var(--error)]">{updateInfo.error}</p>
+                )}
+              </div>
+              {updateInfo.release_url && (
+                <div className="mt-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => window.open(updateInfo.release_url ?? "", "_blank", "noopener,noreferrer")}
+                  >
+                    {t("settings.update.viewRelease")}
+                  </Button>
+                </div>
+              )}
+            </Banner>
+          )}
+        </div>
       </Section>
 
       <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5">

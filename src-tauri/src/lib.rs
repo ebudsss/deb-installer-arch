@@ -13,9 +13,24 @@ use deb_installer_core::security::SensitivePath;
 use deb_installer_core::state::{self, History, InstallRecord};
 use deb_installer_core::LaunchTarget as DebLaunchTarget;
 use deb_installer_core::{normalize, security};
+use reqwest::header::{ACCEPT, USER_AGENT as REQUEST_USER_AGENT};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
+
+const USER_AGENT: &str = "DebInstaller/0.1.0";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    pub release_name: Option<String>,
+    pub released_at: Option<String>,
+    pub update_available: bool,
+    pub error: Option<String>,
+}
 
 const MAX_ENTRIES: usize = 5000;
 
@@ -92,8 +107,12 @@ pub struct BuildRequest {
     /// 118 MB, sedangkan level 19 ≈ 20 detik untuk 107 MB.
     #[serde(default = "default_level")]
     pub compression_level: i32,
+    /// Tunda staging biar tersedia untuk inspeksi manual.
     #[serde(default)]
     pub keep_staging: bool,
+    /// URL sumber .deb (untuk deteksi update nanti).
+    #[serde(default)]
+    pub source_url: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -124,6 +143,14 @@ pub struct Settings {
     /// Isi `mapping.toml` tambahan milik pengguna.
     #[serde(default)]
     pub custom_mapping: String,
+    /// URL repositori GitHub untuk pemeriksaan update (opsional).
+    #[serde(default)]
+    pub repository_url: Option<String>,
+    /// Token GitHub pribadi (opsional). Bila diisi, request ke GitHub API
+    /// menggunakan autentikasi Bearer, sehingga rate limit lebih tinggi dan
+    /// tidak diblokir dengan 403 seperti request tanpa autentikasi.
+    #[serde(default)]
+    pub github_token: Option<String>,
 }
 
 fn default_language() -> String {
@@ -143,6 +170,8 @@ impl Default for Settings {
             keep_packages: true,
             check_aur: true,
             custom_mapping: String::new(),
+            repository_url: None,
+            github_token: None,
         }
     }
 }
@@ -508,6 +537,7 @@ async fn build_package(app: AppHandle, request: BuildRequest) -> Result<BuildRes
                 .to_string_lossy()
                 .to_string(),
             deb_sha256: source_sha256,
+            source_url: request.source_url.clone(),
             pkgname: result.pkgname.clone(),
             pkgver: result.full_version(),
             package_path: result.package_path.to_string_lossy().to_string(),
@@ -731,6 +761,400 @@ fn delete_record(app: AppHandle, pkgname: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse URL GitHub release (tag atau halaman release) menjadi `(owner, repo)`.
+fn parse_github_release_url(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let lowercased = without_fragment.to_lowercase();
+
+    if !lowercased.starts_with("https://github.com/") && !lowercased.starts_with("http://github.com/") {
+        return None;
+    }
+
+    let path = lowercased
+        .strip_prefix("https://github.com/")
+        .or_else(|| lowercased.strip_prefix("http://github.com/"))?
+        .trim_start_matches('/');
+
+    if path.is_empty() {
+        return None;
+    }
+
+    let (owner, rest) = match path.split_once('/') {
+        Some((o, r)) if !o.is_empty() => (o, r),
+        _ => return None,
+    };
+
+    let repo = match rest.split_once('/') {
+        Some((r, _)) if !r.is_empty() => r,
+        _ => return None,
+    };
+
+    Some((owner.to_string(), repo.to_string()))
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    name: Option<String>,
+    html_url: String,
+    published_at: Option<String>,
+}
+
+/// Memeriksa apakah versi aplikasi sudah terbaru dengan membandingkan
+/// dengan release terbaru di GitHub.
+///
+/// `release_url` bisa berupa URL halaman release, URL tag, atau kosong
+/// (maka akan digunakan repo default dari konfigurasi proyek). Versi
+/// saat ini bisa kosong — misalnya dari UI yang belum mengetahuinya.
+#[tauri::command]
+async fn check_update(
+    current_version: String,
+    release_url: Option<String>,
+) -> Result<UpdateInfo, String> {
+    let (owner, repo) = match release_url {
+        Some(ref url) if !url.trim().is_empty() => {
+            parse_github_release_url(url).ok_or_else(|| {
+                "tidak bisa mem Parsing URL release GitHub. Gunakan tautan ke halaman release atau tag, mis. https://github.com/owner/repo/releases/tag/v1.0.0"
+            })?
+        }
+        _ => {
+            let repo_url = std::env::var("DEB_INSTALLER_REPO_URL").unwrap_or_else(|_| {
+                "https://github.com/ebudsss/deb-installer-arch".to_string()
+            });
+            let url = repo_url.trim();
+            parse_github_release_url(url).ok_or_else(|| {
+                format!("tidak bisa mem Parsing URL repo default: {url}")
+            })?
+        }
+    };
+
+    let client = reqwest::Client::new();
+    let api_url = format!(
+        "https://api.github.com/repos/{owner}/{repo}/releases/latest",
+        owner = owner,
+        repo = repo
+    );
+
+    let mut request = client
+        .get(&api_url)
+        .header(REQUEST_USER_AGENT, USER_AGENT)
+        .header(ACCEPT, "application/vnd.github+json");
+
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        if !token.trim().is_empty() {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("gagal terhubung ke GitHub API: {e}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if status == 403 {
+            return Err(format!("GitHub API membatasi request: {body}. Gunakan token GitHub via env GITHUB_TOKEN untuk rate limit lebih tinggi."));
+        }
+        return Err(format!("GitHub API mengembalikan status {status}: {body}"));
+    }
+
+    let release: GithubRelease = response
+        .json()
+        .await
+        .map_err(|e| format!("respons GitHub tidak valid: {e}"))?;
+
+    let latest_version_str = release.tag_name.trim_start_matches('v');
+    let latest_version = Version::parse(latest_version_str).ok();
+
+    let update_available = match (Version::parse(current_version.trim_start_matches('v')), latest_version.clone()) {
+        (Ok(current), Some(latest)) => latest > current,
+        _ => false,
+    };
+
+    Ok(UpdateInfo {
+        current_version: current_version.clone(),
+        latest_version: latest_version.map(|v| v.to_string()),
+        release_url: Some(release.html_url),
+        release_name: release.name,
+        released_at: release.published_at,
+        update_available,
+        error: None,
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+struct PackageUpdateInfo {
+    pkgname: String,
+    current_version: String,
+    latest_version: Option<String>,
+    update_available: bool,
+    release_url: Option<String>,
+    error: Option<String>,
+}
+
+/// Memeriksa apakah ada versi lebih baru untuk package yang ditentukan,
+/// berdasarkan source_url yang disimpan di riwayat.
+#[tauri::command]
+async fn check_package_updates(
+    mut packages: Vec<String>,
+) -> Result<Vec<PackageUpdateInfo>, String> {
+    let history = History::load(&state::default_history_path()).map_err(err)?;
+    let mut results = Vec::new();
+
+    // Urutkan paket agar hasil stabil.
+    packages.sort();
+
+    for pkgname in &packages {
+        let record = match history.find(pkgname) {
+            Some(r) => r,
+            None => {
+                results.push(PackageUpdateInfo {
+                    pkgname: pkgname.clone(),
+                    current_version: String::new(),
+                    latest_version: None,
+                    update_available: false,
+                    release_url: None,
+                    error: Some("Package tidak ditemukan di riwayat".to_string()),
+                });
+                continue;
+            }
+        };
+
+        let url = match &record.source_url {
+            Some(url) if !url.trim().is_empty() => url.clone(),
+            _ => {
+                results.push(PackageUpdateInfo {
+                    pkgname: pkgname.clone(),
+                    current_version: record.deb_version.clone(),
+                    latest_version: None,
+                    update_available: false,
+                    release_url: None,
+                    error: Some("Tidak ada URL sumber yang disimpan".to_string()),
+                });
+                continue;
+            }
+        };
+
+        match check_update_from_url(&url, &record.deb_version).await {
+            Ok(info) => results.push(PackageUpdateInfo {
+                pkgname: pkgname.clone(),
+                current_version: record.deb_version.clone(),
+                latest_version: info.latest_version,
+                update_available: info.update_available,
+                release_url: info.release_url,
+                error: info.error,
+            }),
+            Err(e) => results.push(PackageUpdateInfo {
+                pkgname: pkgname.clone(),
+                current_version: record.deb_version.clone(),
+                latest_version: None,
+                update_available: false,
+                release_url: None,
+                error: Some(e),
+            }),
+        }
+    }
+
+    Ok(results)
+}
+
+async fn check_update_from_url(
+    url: &str,
+    current_version: &str,
+) -> Result<UpdateInfo, String> {
+    let (owner, repo) = parse_github_release_url(url)
+        .ok_or_else(|| "Tidak bisa mem parsing URL sumber. Hanya URL GitHub yang didukung.")?;
+
+    let client = reqwest::Client::new();
+    let api_url = format!(
+        "https://api.github.com/repos/{owner}/{repo}/releases/latest",
+        owner = owner,
+        repo = repo
+    );
+
+    let mut request = client
+        .get(&api_url)
+        .header(REQUEST_USER_AGENT, USER_AGENT)
+        .header(ACCEPT, "application/vnd.github+json");
+
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        if !token.trim().is_empty() {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Gagal terhubung ke GitHub API: {e}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        if status == 403 {
+            return Err(format!("GitHub API membatasi request. Gunakan token GitHub via env GITHUB_TOKEN untuk rate limit lebih tinggi."));
+        }
+        return Err(format!("GitHub API mengembalikan status {status}"));
+    }
+
+    let release: GithubRelease = response
+        .json()
+        .await
+        .map_err(|e| format!("Respons GitHub tidak valid: {e}"))?;
+
+    let latest_version_str = release.tag_name.trim_start_matches('v');
+    let latest_version = Version::parse(latest_version_str).ok();
+
+    let current_parsed = Version::parse(current_version.trim_start_matches('v'));
+    let update_available = match (current_parsed, latest_version.clone()) {
+        (Ok(current), Some(latest)) => latest > current,
+        _ => false,
+    };
+
+    let latest_version_str = latest_version.map(|v| v.to_string());
+
+    Ok(UpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version: latest_version_str,
+        release_url: Some(release.html_url),
+        release_name: release.name,
+        released_at: release.published_at,
+        update_available,
+        error: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_github_release_url_tag() {
+        let url = "https://github.com/owner/repo/releases/tag/v1.2.3";
+        let (owner, repo) = parse_github_release_url(url).unwrap();
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn parse_github_release_url_release_page() {
+        let url = "https://github.com/cli/cli/releases/latest";
+        let (owner, repo) = parse_github_release_url(url).unwrap();
+        assert_eq!(owner, "cli");
+        assert_eq!(repo, "cli");
+    }
+
+    #[test]
+    fn parse_github_release_url_http() {
+        let url = "http://github.com/owner/repo/releases/tag/v1.0.0";
+        let (owner, repo) = parse_github_release_url(url).unwrap();
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn parse_github_release_url_with_fragment() {
+        let url = "https://github.com/owner/repo/releases/tag/v1.0.0#bottom";
+        let (owner, repo) = parse_github_release_url(url).unwrap();
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn parse_github_release_url_rejects_non_github() {
+        assert!(parse_github_release_url("https://gitlab.com/owner/repo").is_none());
+    }
+
+    #[test]
+    fn parse_github_release_url_rejects_malformed() {
+        assert!(parse_github_release_url("https://github.com/").is_none());
+        assert!(parse_github_release_url("https://github.com/owner").is_none());
+        assert!(parse_github_release_url("https://github.com/owner/").is_none());
+    }
+
+    #[test]
+    fn parse_github_release_url_case_insensitive_scheme() {
+        let url = "HTTP://GITHUB.COM/owner/repo/releases/tag/v1.0.0";
+        let (owner, repo) = parse_github_release_url(url).unwrap();
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn parse_github_release_url_strips_whitespace() {
+        let url = "  https://github.com/owner/repo/releases/latest  ";
+        let (owner, repo) = parse_github_release_url(url).unwrap();
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn update_source_url_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut history = History::default();
+        history.add(InstallRecord {
+            id: "id-1".into(),
+            deb_name: "demo".into(),
+            deb_version: "1.0-1".into(),
+            deb_path: "/tmp/x.deb".into(),
+            deb_sha256: "abc".into(),
+            source_url: None,
+            pkgname: "demo-deb".into(),
+            pkgver: "1.0-1".into(),
+            package_path: "/tmp/x.pkg.tar.zst".into(),
+            converted_at: 100,
+            installed_at: None,
+            uninstalled_at: None,
+        });
+        history.save(&path).unwrap();
+
+        update_source_url_in_history(&path, "demo-deb".to_string(), Some("https://github.com/owner/repo/releases/latest".to_string())).unwrap();
+        let loaded = History::load(&path).unwrap();
+        let record = loaded.find("demo-deb").unwrap();
+        assert_eq!(
+            record.source_url.as_deref(),
+            Some("https://github.com/owner/repo/releases/latest")
+        );
+
+        update_source_url_in_history(&path, "demo-deb".to_string(), None).unwrap();
+        let loaded = History::load(&path).unwrap();
+        assert_eq!(loaded.find("demo-deb").unwrap().source_url, None);
+    }
+
+    #[test]
+    fn update_source_url_missing_pkg_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        update_source_url_in_history(&path, "nonexistent".to_string(), Some("https://github.com/o/r".to_string()))
+            .unwrap_err();
+    }
+}
+
+/// Perbarui `source_url` untuk satu paket yang ada di riwayat.
+fn update_source_url_in_history(history_path: &Path, pkgname: String, source_url: Option<String>) -> Result<(), String> {
+    let mut history = History::load(history_path).map_err(err)?;
+    let mut updated = false;
+    for record in &mut history.records {
+        if record.pkgname == pkgname {
+            record.source_url = source_url.clone();
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        return Err(format!("paket {pkgname} tidak ditemukan di riwayat"));
+    }
+    history.save(history_path).map_err(err)
+}
+
+#[tauri::command]
+fn update_source_url(pkgname: String, source_url: Option<String>) -> Result<(), String> {
+    update_source_url_in_history(&state::default_history_path(), pkgname, source_url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -753,7 +1177,10 @@ pub fn run() {
             get_settings,
             save_settings,
             refresh_file_db,
-            delete_record
+            delete_record,
+            check_update,
+            check_package_updates,
+            update_source_url
         ])
         .run(tauri::generate_context!())
         .expect("gagal menjalankan DebInstaller");

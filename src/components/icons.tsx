@@ -181,3 +181,19 @@ export const IconFile = (p: IconProps) => (
   </Icon>
 );
 
+export const IconLink = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M10 13a5 5 0 1 0 0-10 5 5 0 0 0 0 10Z" />
+    <path d="m10 13 3.3 3.3a1 1 0 0 0 1.4 0l5-5a1 1 0 0 0 0-1.4L13.7 9.7a1 1 0 0 0-1.4 0L10 13Z" />
+  </Icon>
+);
+
+export const IconUpdate = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M21 12a9 9 0 1 1-9-9" />
+    <path d="M21 3v6h-6" />
+    <path d="M12 10v4" />
+    <path d="M9 12h6" />
+  </Icon>
+);
+

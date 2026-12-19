@@ -405,6 +405,7 @@ fn cmd_build(
             .to_string_lossy()
             .to_string(),
         deb_sha256: deb.sha256.clone(),
+        source_url: None,
         pkgname: result.pkgname.clone(),
         pkgver: result.full_version(),
         package_path: result.package_path.to_string_lossy().to_string(),
@@ -610,6 +611,7 @@ fn archive_build(
             .to_string_lossy()
             .to_string(),
         deb_sha256: pkg.sha256.clone(),
+        source_url: None,
         pkgname: result.pkgname.clone(),
         pkgver: result.full_version(),
         package_path: result.package_path.to_string_lossy().to_string(),

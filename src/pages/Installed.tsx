@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import brandSymbol from "../assets/brand-symbol.png";
-import { api, type InstalledEntry } from "../lib/api";
+import { api, type InstalledEntry, type PackageUpdateInfo } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../components/toast";
 import {
@@ -26,6 +26,7 @@ import {
   IconSearch,
   IconTrash,
   IconX,
+  IconLink,
 } from "../components/icons";
 
 type Filter = "all" | "installed" | "pending";
@@ -49,6 +50,13 @@ export function Installed({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [log, setLog] = useState<string[]>([]);
+  const [editTarget, setEditTarget] = useState<InstalledEntry | null>(null);
+  const [editUrl, setEditUrl] = useState("");
+  const [savingSource, setSavingSource] = useState(false);
+  const [updateCheckResults, setUpdateCheckResults] = useState<Map<string, PackageUpdateInfo>>(
+    new Map()
+  );
+  const [checkingUpdates, setCheckingUpdates] = useState<Set<string>>(new Set());
 
   const reload = useCallback(() => {
     api
@@ -89,6 +97,11 @@ export function Installed({
     });
   }, [records, query, filter]);
 
+  const checkableSources = useMemo(
+    () => visible.filter((record) => record.source_url && record.source_url.trim() !== "").length,
+    [visible],
+  );
+
   async function open(record: InstalledEntry) {
     try {
       await api.launch(record.pkgname);
@@ -117,18 +130,63 @@ export function Installed({
     }
   }
 
-  async function forget(record: InstalledEntry) {
+  async function startEditingSource(record: InstalledEntry) {
+    setEditTarget(record);
+    setEditUrl(record.source_url ?? "");
+  }
+
+  async function saveSourceUrl() {
+    if (!editTarget) return;
+    setSavingSource(true);
     try {
-      await api.deleteRecord(record.pkgname);
+      await api.updateSourceUrl(editTarget.pkgname, editUrl || null);
+      toast.success(t("installed.sourceUrlSaved"));
+      setEditTarget(null);
+      setEditUrl("");
       reload();
     } catch (e) {
       onError(String(e));
+    } finally {
+      setSavingSource(false);
+    }
+  }
+
+  async function checkUpdatesForVisible() {
+    const packages = visible
+      .filter((r) => r.source_url && r.source_url.trim() !== "")
+      .map((r) => r.pkgname);
+    if (packages.length === 0) {
+      toast.info(t("installed.noSourceUrl"));
+      return;
+    }
+    setCheckingUpdates((prev) => new Set([...prev, ...packages]));
+    try {
+      const results = await api.checkPackageUpdates(packages);
+      const map = new Map<string, PackageUpdateInfo>();
+      for (const r of results) {
+        map.set(r.pkgname, r);
+      }
+      setUpdateCheckResults(map);
+      const hasUpdate = results.some((r) => r.update_available);
+      if (hasUpdate) {
+        toast.success(t("installed.updateFound"));
+      } else {
+        toast.info(t("installed.noUpdateFound"));
+      }
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setCheckingUpdates((prev) => {
+        const next = new Set(prev);
+        for (const p of packages) next.delete(p);
+        return next;
+      });
     }
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-[64rem] flex-col gap-5">
-      <header className="flex flex-wrap items-start justify-between gap-3">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[64rem] flex-col gap-5">
+      <header className="flex shrink-0 flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[22px] font-semibold leading-tight tracking-tight">
             {t("installed.title")}
@@ -144,7 +202,7 @@ export function Installed({
       </header>
 
       {records === null ? (
-        <div className="grid gap-2.5 sm:grid-cols-3">
+        <div className="grid shrink-0 gap-2.5 sm:grid-cols-3">
           {[0, 1, 2].map((i) => (
             <div
               key={i}
@@ -158,7 +216,7 @@ export function Installed({
           ))}
         </div>
       ) : (
-        <div className="grid gap-2.5 sm:grid-cols-3">
+        <div className="grid shrink-0 gap-2.5 sm:grid-cols-3">
           <StatCard
             label={t("installed.stat.total")}
             value={stats.total}
@@ -190,9 +248,9 @@ export function Installed({
           action={<Button onClick={onGoHome}>{t("installed.emptyAction")}</Button>}
         />
       ) : records !== null ? (
-        <Card className="overflow-hidden">
+        <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Toolbar */}
-          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2.5">
             <div className="relative min-w-[12rem] flex-1">
               <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--faint)]">
                 <IconSearch size={14} />
@@ -236,6 +294,19 @@ export function Installed({
                 </button>
               ))}
             </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void checkUpdatesForVisible()}
+              disabled={checkableSources === 0 || checkingUpdates.size > 0}
+              title={t("installed.checkUpdates")}
+            >
+              <IconRefresh
+                size={13}
+                className={checkingUpdates.size > 0 ? "animate-spin" : undefined}
+              />
+              {checkingUpdates.size > 0 ? t("installed.checking") : t("installed.checkUpdates")}
+            </Button>
             <IconButton label={t("common.refresh")} onClick={reload}>
               <IconRefresh size={14} />
             </IconButton>
@@ -247,15 +318,30 @@ export function Installed({
               <p className="mt-1 text-[12px] text-[var(--muted)]">{t("installed.searchEmptyBody")}</p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div
+              className="min-h-0 flex-1 overflow-auto overscroll-x-contain"
+              role="region"
+              aria-label={t("installed.tableRegion")}
+              tabIndex={0}
+            >
               <table className="w-full min-w-[40rem] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[10.5px] uppercase tracking-wider text-[var(--faint)]">
-                    <th className="px-3.5 py-2 font-medium">{t("installed.package")}</th>
-                    <th className="px-3.5 py-2 font-medium">{t("installed.version")}</th>
-                    <th className="px-3.5 py-2 font-medium">{t("installed.status")}</th>
-                    <th className="px-3.5 py-2 font-medium">{t("installed.source")}</th>
-                    <th className="px-3.5 py-2 text-right font-medium">{t("installed.actions")}</th>
+                    <th className="sticky top-0 z-10 bg-[var(--surface)] px-3.5 py-2 font-medium">
+                      {t("installed.package")}
+                    </th>
+                    <th className="sticky top-0 z-10 bg-[var(--surface)] px-3.5 py-2 font-medium">
+                      {t("installed.version")}
+                    </th>
+                    <th className="sticky top-0 z-10 bg-[var(--surface)] px-3.5 py-2 font-medium">
+                      {t("installed.status")}
+                    </th>
+                    <th className="sticky top-0 z-10 bg-[var(--surface)] px-3.5 py-2 font-medium">
+                      {t("installed.source")}
+                    </th>
+                    <th className="sticky top-0 z-10 bg-[var(--surface)] px-3.5 py-2 text-right font-medium">
+                      {t("installed.actions")}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border)]">
@@ -291,10 +377,25 @@ export function Installed({
                         </td>
                         <td className="max-w-[16rem] px-3.5 py-2.5">
                           <div className="truncate text-[12px]">{record.deb_name}</div>
-                          <div
-                            className="mt-0.5 flex items-center gap-1 truncate text-[10.5px] text-[var(--faint)]"
-                            title={record.deb_path}
-                          >
+                          <div className="mt-0.5 flex items-center gap-1">
+                            {record.source_url && record.source_url.trim() !== "" ? (
+                              <a
+                                href={record.source_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 truncate text-[10.5px] text-[var(--accent)] hover:underline"
+                                title={record.source_url}
+                              >
+                                <IconLink size={9} className="shrink-0" />
+                                <span className="truncate">{record.source_url}</span>
+                              </a>
+                            ) : (
+                              <span className="truncate text-[10.5px] text-[var(--faint)]">
+                                {t("installed.noSourceUrl")}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-1 truncate text-[10.5px] text-[var(--faint)]">
                             <IconFolder size={9} className="shrink-0" />
                             <span className="truncate">{record.deb_path}</span>
                           </div>
@@ -312,6 +413,59 @@ export function Installed({
                                 {t("installed.open")}
                               </Button>
                             ) : null}
+                            {checkingUpdates.has(record.pkgname) ? (
+                              <span className="flex items-center gap-1 text-[10.5px] text-[var(--muted)]">
+                                <span className="inline-block h-3 w-3 rounded-full border-2 border-[var(--border-strong)] border-t-[var(--accent)] animate-spin" />
+                                {t("installed.checking")}
+                              </span>
+                            ) : null}
+                            {!checkingUpdates.has(record.pkgname) && updateCheckResults.has(record.pkgname) ? (
+                              <span className="flex max-w-[10rem] min-w-0 items-center gap-1">
+                                {(() => {
+                                  const info = updateCheckResults.get(record.pkgname);
+                                  if (!info) return null;
+                                  if (info.update_available) {
+                                    return (
+                                      <>
+                                        <IconCheck size={12} className="shrink-0 text-[var(--success)]" />
+                                        <span className="truncate text-[10.5px] text-[var(--success)]">
+                                          {t("installed.updateAvailable")}
+                                        </span>
+                                      </>
+                                    );
+                                  }
+                                  if (info.error) {
+                                    return (
+                                      <>
+                                        <IconX size={12} className="shrink-0 text-[var(--error)]" />
+                                        <span
+                                          className="truncate text-[10.5px] text-[var(--error)]"
+                                          title={info.error}
+                                        >
+                                          {info.error}
+                                        </span>
+                                      </>
+                                    );
+                                  }
+                                  return (
+                                    <span className="truncate text-[10.5px] text-[var(--muted)]">
+                                      {t("installed.noUpdateFound")}
+                                    </span>
+                                  );
+                                })()}
+                              </span>
+                            ) : null}
+                            {installed ? (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => startEditingSource(record)}
+                                title={t("installed.editSource")}
+                              >
+                                <IconLink size={12} />
+                                {t("installed.editSource")}
+                              </Button>
+                            ) : null}
                             {installed ? (
                               <Button
                                 variant="danger"
@@ -326,16 +480,7 @@ export function Installed({
                                 )}
                                 {t("installed.uninstall")}
                               </Button>
-                            ) : (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => void forget(record)}
-                                title={t("installed.forget")}
-                              >
-                                {t("installed.forget")}
-                              </Button>
-                            )}
+                            ) : null}
                           </div>
                         </td>
                       </tr>
@@ -349,7 +494,7 @@ export function Installed({
       ) : null}
 
       {log.length > 0 ? (
-        <section>
+        <section className="shrink-0">
           <SectionHeader title={t("progress.log")} />
           <Card className="p-0">
             <pre className="log max-h-52 overflow-auto p-3.5">{log.join("\n")}</pre>
@@ -390,6 +535,63 @@ export function Installed({
         <div className="mt-3">
           <Banner tone="warning">{t("installed.confirmWarning")}</Banner>
         </div>
+      </Modal>
+
+      <Modal
+        open={editTarget !== null}
+        onClose={() => {
+          setEditTarget(null);
+          setEditUrl("");
+        }}
+        title={t("installed.editSourceUrlTitle")}
+        description={t("installed.editSourceUrlDescription")}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setEditTarget(null)}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => void saveSourceUrl()}
+              disabled={savingSource || editUrl.trim() === ""}
+            >
+              {savingSource ? (
+                <>
+                  <IconRefresh size={13} className="animate-spin" />
+                  {t("installed.savingSource")}
+                </>
+              ) : (
+                t("installed.saveSource")
+              )}
+            </Button>
+          </>
+        }
+      >
+        {editTarget && (
+          <div className="space-y-3">
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-2)] px-3 py-2.5">
+              <div className="flex items-center gap-2">
+                <code className="text-[13px] font-medium">{editTarget.pkgname}</code>
+                <span className="text-[12px] tabular-nums text-[var(--muted)]">{editTarget.pkgver}</span>
+              </div>
+            </div>
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--muted)]">
+                {t("installed.sourceUrlLabel")}
+              </label>
+              <input
+                type="url"
+                value={editUrl}
+                onChange={(e) => setEditUrl(e.target.value)}
+                placeholder={t("installed.sourceUrlPlaceholder")}
+                className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg-2)] px-3 py-2 text-[13px] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-[var(--faint)]">
+                {t("installed.sourceUrlHint")}
+              </p>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

@@ -13,6 +13,9 @@ pub struct InstallRecord {
     pub deb_version: String,
     pub deb_path: String,
     pub deb_sha256: String,
+    /// URL sumber .deb asli (jika ada).
+    #[serde(default)]
+    pub source_url: Option<String>,
     /// Nama paket pacman hasil konversi.
     pub pkgname: String,
     pub pkgver: String,
@@ -162,6 +165,7 @@ mod tests {
             deb_version: "1.0-1".into(),
             deb_path: "/tmp/x.deb".into(),
             deb_sha256: "abc".into(),
+            source_url: None,
             pkgname: pkgname.into(),
             pkgver: "1.0-1".into(),
             package_path: "/tmp/x.pkg.tar.zst".into(),

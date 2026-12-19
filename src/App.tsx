@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS: Settings = {
   keep_packages: true,
   check_aur: true,
   custom_mapping: "",
+  repository_url: null,
 };
 
 const NAV: { id: NavId; label: StringKey; icon: typeof IconHome }[] = [
@@ -159,7 +160,7 @@ function Shell() {
               {i18n.t("common.loading")}
             </div>
           ) : (
-            <div key={screen.kind} className="animate-fade px-5 py-6">
+            <div key={screen.kind} className="animate-fade h-full px-5 py-6">
               {screen.kind === "home" ? (
                 <Home
                   onAnalyzed={(analysis) => setScreen({ kind: "review", analysis })}
