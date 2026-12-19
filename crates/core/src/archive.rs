@@ -544,7 +544,8 @@ pub fn package_name_from_path(path: &Path) -> String {
     }
 }
 
-/// Versi dari nama berkas: `myapp-1.2.3-linux-x64.tar.gz` → `1.2.3`.
+/// Versi dari nama berkas: `myapp-1.2.3-linux-x64.tar.gz` → `1.2.3`,
+/// `rustyard-v0.38.5-x86_64.tar.gz` → `0.38.5`.
 pub fn version_from_path(path: &Path) -> Option<String> {
     let stem = strip_archive_suffix(
         &path
@@ -552,9 +553,12 @@ pub fn version_from_path(path: &Path) -> Option<String> {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default(),
     );
-    let candidate = stem.split(['-', '_']).find(|part| {
-        let mut chars = part.chars();
-        matches!(chars.next(), Some(c) if c.is_ascii_digit()) && part.chars().any(|c| c == '.')
+    let candidate = stem.split(['-', '_']).find_map(|part| {
+        let trimmed = part.strip_prefix(['v', 'V']).unwrap_or(part);
+        let mut chars = trimmed.chars();
+        let starts_with_digit =
+            matches!(chars.next(), Some(c) if c.is_ascii_digit()) && trimmed.contains('.');
+        starts_with_digit.then_some(trimmed)
     })?;
     let cleaned: String = candidate
         .chars()
@@ -676,6 +680,17 @@ mod tests {
         let p = Path::new("MyApp_2.3.0_amd64.tar.xz");
         assert_eq!(package_name_from_path(p), "myapp");
         assert_eq!(version_from_path(p).as_deref(), Some("2.3.0"));
+    }
+
+    #[test]
+    fn parses_v_prefixed_version_from_filename() {
+        let p = Path::new("rustyard-v0.38.5-x86_64-unknown-linux-gnu.tar.gz");
+        assert_eq!(package_name_from_path(p), "rustyard");
+        assert_eq!(version_from_path(p).as_deref(), Some("0.38.5"));
+
+        let p = Path::new("Ghost-Downloader-v4.6.1-Linux-x86_64.tar.xz");
+        assert_eq!(package_name_from_path(p), "ghost-downloader");
+        assert_eq!(version_from_path(p).as_deref(), Some("4.6.1"));
     }
 
     #[test]
