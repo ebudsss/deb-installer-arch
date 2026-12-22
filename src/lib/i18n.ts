@@ -17,6 +17,15 @@ const strings = {
   "home.dropActive": ["Lepaskan untuk menganalisis", "Release to analyze"],
   "home.choose": ["Pilih file", "Choose a file"],
   "home.analyzing": ["Menganalisis paket…", "Analyzing package…"],
+  "home.github.title": ["Dari GitHub", "From GitHub"],
+  "home.github.body": [
+    "Tempel URL repositori. Rilis terbaru dicari otomatis, aset yang cocok diunduh, lalu dianalisis.",
+    "Paste a repository URL. The latest release is found automatically, the matching asset is downloaded, then analyzed.",
+  ],
+  "home.github.placeholder": ["https://github.com/owner/repo", "https://github.com/owner/repo"],
+  "home.github.fetch": ["Cari rilis terbaru", "Find latest release"],
+  "home.github.fetching": ["Mencari…", "Searching…"],
+  "home.github.label": ["URL repositori GitHub", "GitHub repository URL"],
   "home.recent": ["Terakhir dibuka", "Recently opened"],
   "home.recentHint": ["Klik untuk membuka kembali", "Click to reopen"],
   "home.hint": [

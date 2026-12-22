@@ -762,36 +762,31 @@ fn delete_record(app: AppHandle, pkgname: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse URL GitHub release (tag atau halaman release) menjadi `(owner, repo)`.
+/// Parse URL repositori atau rilis GitHub menjadi `(owner, repo)`. Menerima
+/// `https://github.com/owner/repo`, URL halaman rilis/tag, `github.com/owner/repo`,
+/// dan singkatan `owner/repo`. Huruf besar-kecil nama dipertahankan.
 fn parse_github_release_url(url: &str) -> Option<(String, String)> {
     let trimmed = url.trim();
-    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
-    let lowercased = without_fragment.to_lowercase();
+    let cleaned = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
+    let lower = cleaned.to_lowercase();
 
-    if !lowercased.starts_with("https://github.com/") && !lowercased.starts_with("http://github.com/") {
+    let (path, shorthand) = ["https://github.com/", "http://github.com/", "github.com/"]
+        .iter()
+        .find(|prefix| lower.starts_with(*prefix))
+        .map(|prefix| (&cleaned[prefix.len()..], false))
+        .or_else(|| (!cleaned.contains(':')).then_some((cleaned, true)))?;
+
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 || (shorthand && segments.len() != 2) {
         return None;
     }
-
-    let path = lowercased
-        .strip_prefix("https://github.com/")
-        .or_else(|| lowercased.strip_prefix("http://github.com/"))?
-        .trim_start_matches('/');
-
-    if path.is_empty() {
-        return None;
-    }
-
-    let (owner, rest) = match path.split_once('/') {
-        Some((o, r)) if !o.is_empty() => (o, r),
-        _ => return None,
-    };
-
-    let repo = match rest.split_once('/') {
-        Some((r, _)) if !r.is_empty() => r,
-        _ => return None,
-    };
-
-    Some((owner.to_string(), repo.to_string()))
+    let owner = segments[0];
+    let repo = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+    // Nama GitHub: pemilik hanya huruf, angka, `-`; repositori boleh `.` dan `_`.
+    let owner_ok = owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let repo_ok = !repo.is_empty()
+        && repo.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (owner_ok && repo_ok).then(|| (owner.to_string(), repo.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -1058,6 +1053,83 @@ async fn download_to(app: &AppHandle, url: &str, dest: &Path, total_hint: u64) -
     std::fs::rename(&tmp, dest).map_err(err)
 }
 
+/// Memilih aset rilis yang cocok dengan sistem ini dan mengunduhnya ke
+/// `download_dir`. Mengembalikan jalur berkas hasil unduhan.
+async fn download_release_asset(
+    app: &AppHandle,
+    release: &GithubRelease,
+    previous: update::SourceKind,
+    download_dir: &Path,
+) -> Result<PathBuf, String> {
+    let version = release.tag_name.trim_start_matches('v');
+    let asset = update::pick_asset(&release.assets, previous, std::env::consts::ARCH, is_supported_path)
+        .ok_or_else(|| {
+            format!(
+                "Rilis {version} tidak punya berkas .deb atau arsip tar untuk {}",
+                std::env::consts::ARCH
+            )
+        })?;
+    if !update::is_trusted_download_url(&asset.browser_download_url) {
+        return Err("URL unduhan tidak tepercaya; hanya github.com via HTTPS".to_string());
+    }
+    let file_name = update::safe_file_name(&asset.name).ok_or("Nama aset tidak valid")?;
+    std::fs::create_dir_all(download_dir).map_err(err)?;
+    let dest = download_dir.join(&file_name);
+    let _ = app.emit(
+        "progress",
+        Progress {
+            stage: "download".into(),
+            message: format!("Mengunduh {file_name}…"),
+        },
+    );
+    download_to(app, &asset.browser_download_url, &dest, asset.size).await?;
+    Ok(dest)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchedPackage {
+    pub path: String,
+    pub file_name: String,
+    pub version: String,
+    pub release_name: Option<String>,
+    pub release_url: String,
+    /// URL repositori kanonis, disimpan sebagai sumber untuk cek update.
+    pub source_url: String,
+}
+
+/// Memasang dari GitHub: cari rilis terbaru repositori, unduh aset `.deb`
+/// atau arsip yang cocok, lalu serahkan jalurnya untuk dianalisis.
+#[tauri::command]
+async fn fetch_github_package(app: AppHandle, url: String) -> Result<FetchedPackage, String> {
+    let (owner, repo) = parse_github_release_url(&url).ok_or(
+        "URL GitHub tidak valid. Contoh: https://github.com/owner/repo atau owner/repo",
+    )?;
+    let _ = app.emit(
+        "progress",
+        Progress {
+            stage: "download".into(),
+            message: "Mencari rilis terbaru…".into(),
+        },
+    );
+    let release = fetch_latest_release(&owner, &repo).await?;
+    let download_dir = state::default_cache_dir()
+        .join("downloads")
+        .join(format!("{owner}-{repo}"));
+    let path = download_release_asset(&app, &release, update::SourceKind::Deb, &download_dir).await?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok(FetchedPackage {
+        path: path.to_string_lossy().to_string(),
+        file_name,
+        version: release.tag_name.trim_start_matches('v').to_string(),
+        release_name: release.name,
+        release_url: release.html_url,
+        source_url: format!("https://github.com/{owner}/{repo}"),
+    })
+}
+
 /// Memperbarui paket terpasang: ambil rilis terbaru dari `source_url`,
 /// unduh aset yang cocok, konversi, lalu pasang. Riwayat (termasuk
 /// `source_url`) diperbarui oleh langkah konversi.
@@ -1100,24 +1172,8 @@ async fn update_package(app: AppHandle, pkgname: String) -> Result<InstallOutcom
     }
 
     let previous = update::SourceKind::from_path(&record.deb_path);
-    let asset = update::pick_asset(&release.assets, previous, std::env::consts::ARCH, is_supported_path)
-        .ok_or_else(|| {
-            format!(
-                "Rilis {latest} tidak punya berkas .deb atau arsip tar untuk {}",
-                std::env::consts::ARCH
-            )
-        })?
-        .clone();
-    if !update::is_trusted_download_url(&asset.browser_download_url) {
-        return Err("URL unduhan tidak tepercaya; hanya github.com via HTTPS".to_string());
-    }
-    let file_name = update::safe_file_name(&asset.name).ok_or("Nama aset tidak valid")?;
-
     let download_dir = state::default_cache_dir().join("downloads").join(&pkgname);
-    std::fs::create_dir_all(&download_dir).map_err(err)?;
-    let dest = download_dir.join(&file_name);
-    emit(format!("Mengunduh {file_name}…"));
-    download_to(&app, &asset.browser_download_url, &dest, asset.size).await?;
+    let dest = download_release_asset(&app, &release, previous, &download_dir).await?;
 
     let built = build_package(
         app.clone(),
@@ -1199,6 +1255,36 @@ mod tests {
         let (owner, repo) = parse_github_release_url(url).unwrap();
         assert_eq!(owner, "owner");
         assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn parse_github_release_url_accepts_repo_and_shorthand() {
+        for input in [
+            "https://github.com/Owner/Repo",
+            "https://github.com/Owner/Repo.git",
+            "https://github.com/Owner/Repo/",
+            "github.com/Owner/Repo",
+            "Owner/Repo",
+            "https://github.com/Owner/Repo?tab=readme#top",
+        ] {
+            let (owner, repo) = parse_github_release_url(input).unwrap_or_else(|| panic!("{input}"));
+            assert_eq!((owner.as_str(), repo.as_str()), ("Owner", "Repo"), "{input}");
+        }
+    }
+
+    #[test]
+    fn parse_github_release_url_rejects_other_hosts_and_junk() {
+        for input in [
+            "gitlab.com/owner/repo",
+            "https://example.com/owner/repo",
+            "a/b/c",
+            "owner",
+            "own er/repo",
+            "owner/re$po",
+            "../repo",
+        ] {
+            assert!(parse_github_release_url(input).is_none(), "{input}");
+        }
     }
 
     #[test]
@@ -1300,6 +1386,7 @@ pub fn run() {
             check_update,
             check_package_updates,
             update_package,
+            fetch_github_package,
             update_source_url
         ])
         .run(tauri::generate_context!())

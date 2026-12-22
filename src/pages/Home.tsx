@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import brandSymbol from "../assets/brand-symbol.png";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { api, type Analysis, type InstallRecord } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { Button, SectionHeader, Spinner } from "../components/ui";
@@ -11,6 +12,7 @@ import {
   IconClock,
   IconFile,
   IconFolder,
+  IconGlobe,
   IconLayers,
   IconPackage,
   IconShield,
@@ -32,13 +34,16 @@ export function Home({
   onAnalyzed,
   onError,
 }: {
-  onAnalyzed: (analysis: Analysis) => void;
+  onAnalyzed: (analysis: Analysis, sourceUrl?: string) => void;
   onError: (message: string) => void;
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [recent, setRecent] = useState<InstallRecord[]>([]);
+  const [githubUrl, setGithubUrl] = useState("");
+  const [fetching, setFetching] = useState(false);
+  const [fetchStatus, setFetchStatus] = useState("");
 
   useEffect(() => {
     api.listInstalled().then(setRecent).catch(() => setRecent([]));
@@ -57,6 +62,27 @@ export function Home({
       onError(String(e));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function fetchFromGithub() {
+    const url = githubUrl.trim();
+    if (!url || fetching) return;
+    setFetching(true);
+    setFetchStatus(t("home.github.fetching"));
+    const off = await listen<{ message: string }>("progress", (event) =>
+      setFetchStatus(event.payload.message),
+    );
+    try {
+      const fetched = await api.fetchGithubPackage(url);
+      const analysis = await api.analyze(fetched.path);
+      onAnalyzed(analysis, fetched.source_url);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      off();
+      setFetching(false);
+      setFetchStatus("");
     }
   }
 
@@ -181,6 +207,46 @@ export function Home({
           </>
         )}
       </div>
+
+      {/* Pasang dari GitHub */}
+      <section>
+        <SectionHeader title={t("home.github.title")} />
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void fetchFromGithub();
+          }}
+          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 shadow-[var(--shadow-sm)]"
+        >
+          <p className="text-[12px] leading-relaxed text-[var(--muted)]">{t("home.github.body")}</p>
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[14rem] flex-1">
+              <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--faint)]">
+                <IconGlobe size={14} />
+              </span>
+              <input
+                value={githubUrl}
+                onChange={(event) => setGithubUrl(event.target.value)}
+                placeholder={t("home.github.placeholder")}
+                aria-label={t("home.github.label")}
+                disabled={fetching || busy}
+                spellCheck={false}
+                autoComplete="off"
+                className="h-9 w-full rounded-lg border border-[var(--border)] bg-[var(--bg-2)] pl-8 pr-3 text-[12.5px] text-[var(--fg)] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
+              />
+            </div>
+            <Button type="submit" disabled={githubUrl.trim() === "" || fetching || busy}>
+              {fetching ? <Spinner size={14} /> : <IconGlobe size={15} />}
+              {fetching ? t("home.github.fetching") : t("home.github.fetch")}
+            </Button>
+          </div>
+          {fetching && fetchStatus ? (
+            <p className="mt-2 text-[11.5px] text-[var(--muted)]" role="status">
+              {fetchStatus}
+            </p>
+          ) : null}
+        </form>
+      </section>
 
       {/* Berkas terakhir */}
       {recentDebs.length > 0 ? (

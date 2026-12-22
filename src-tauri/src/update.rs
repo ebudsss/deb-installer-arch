@@ -266,6 +266,26 @@ mod tests {
     }
 
     #[test]
+    fn picks_deb_from_a_realistic_multi_platform_release() {
+        let assets: Vec<_> = [
+            "bat-musl_0.24.0_amd64.deb",
+            "bat-musl_0.24.0_arm64.deb",
+            "bat-musl_0.24.0_i686.deb",
+            "bat-v0.24.0-x86_64-unknown-linux-gnu.tar.gz",
+            "bat-v0.24.0-aarch64-apple-darwin.tar.gz",
+            "bat-v0.24.0-x86_64-pc-windows-msvc.zip",
+            "bat-v0.24.0-arm-unknown-linux-gnueabihf.tar.gz",
+        ]
+        .iter()
+        .map(|n| asset(n))
+        .collect();
+        let picked = pick_asset(&assets, SourceKind::Deb, "x86_64", installable).unwrap();
+        assert_eq!(picked.name, "bat-musl_0.24.0_amd64.deb");
+        let aarch = pick_asset(&assets, SourceKind::Deb, "aarch64", installable).unwrap();
+        assert_eq!(aarch.name, "bat-musl_0.24.0_arm64.deb");
+    }
+
+    #[test]
     fn download_url_must_be_github_https() {
         assert!(is_trusted_download_url("https://github.com/o/r/releases/download/v1/a.deb"));
         assert!(!is_trusted_download_url("http://github.com/o/r/a.deb"));

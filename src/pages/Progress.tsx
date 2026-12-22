@@ -24,11 +24,13 @@ const STAGES: { id: Phase | "analyze"; labelKey: "progress.stage.analyze" | "pro
 export function Progress({
   analysis,
   settings,
+  sourceUrl,
   onDone,
   onRetry,
 }: {
   analysis: Analysis;
   settings: Settings;
+  sourceUrl?: string;
   onDone: () => void;
   onRetry: () => void;
 }) {
@@ -73,6 +75,7 @@ export function Progress({
           include_install_script: true,
           compression_level: 10,
           keep_staging: false,
+          source_url: sourceUrl ?? null,
         });
         setResult(built);
         setPhase("install");

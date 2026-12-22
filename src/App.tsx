@@ -13,8 +13,8 @@ import { SettingsPage } from "./pages/Settings";
 
 type Screen =
   | { kind: "home" }
-  | { kind: "review"; analysis: Analysis }
-  | { kind: "progress"; analysis: Analysis }
+  | { kind: "review"; analysis: Analysis; sourceUrl?: string }
+  | { kind: "progress"; analysis: Analysis; sourceUrl?: string }
   | { kind: "installed" }
   | { kind: "settings" };
 
@@ -163,7 +163,9 @@ function Shell() {
             <div key={screen.kind} className="animate-fade min-h-full px-5 py-6">
               {screen.kind === "home" ? (
                 <Home
-                  onAnalyzed={(analysis) => setScreen({ kind: "review", analysis })}
+                  onAnalyzed={(analysis, sourceUrl) =>
+                    setScreen({ kind: "review", analysis, sourceUrl })
+                  }
                   onError={reportError}
                 />
               ) : null}
@@ -172,7 +174,13 @@ function Shell() {
                 <Review
                   analysis={screen.analysis}
                   onBack={() => setScreen({ kind: "home" })}
-                  onInstall={() => setScreen({ kind: "progress", analysis: screen.analysis })}
+                  onInstall={() =>
+                    setScreen({
+                      kind: "progress",
+                      analysis: screen.analysis,
+                      sourceUrl: screen.sourceUrl,
+                    })
+                  }
                 />
               ) : null}
 
@@ -180,8 +188,11 @@ function Shell() {
                 <Progress
                   analysis={screen.analysis}
                   settings={settings}
+                  sourceUrl={screen.sourceUrl}
                   onDone={() => setScreen({ kind: "home" })}
-                  onRetry={() => setScreen({ kind: "review", analysis: screen.analysis })}
+                  onRetry={() =>
+                    setScreen({ kind: "review", analysis: screen.analysis, sourceUrl: screen.sourceUrl })
+                  }
                 />
               ) : null}
 

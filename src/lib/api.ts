@@ -108,6 +108,17 @@ export interface BuildRequest {
   /** Level zstd 1-22; 10 adalah kompromi waktu/ukuran yang dipakai UI. */
   compression_level: number;
   keep_staging: boolean;
+  /** URL sumber (mis. repositori GitHub) untuk cek update nanti. */
+  source_url?: string | null;
+}
+
+export interface FetchedPackage {
+  path: string;
+  file_name: string;
+  version: string;
+  release_name: string | null;
+  release_url: string;
+  source_url: string;
 }
 
 export interface BuildResult {
@@ -209,6 +220,8 @@ export const api = {
     invoke<UpdateInfo>("check_update", { currentVersion, releaseUrl }),
   checkPackageUpdates: (packages: string[]) =>
     invoke<PackageUpdateInfo[]>("check_package_updates", { packages }),
+  fetchGithubPackage: (url: string) =>
+    invoke<FetchedPackage>("fetch_github_package", { url }),
   updatePackage: (pkgname: string) =>
     invoke<InstallOutcome>("update_package", { pkgname }),
   updateSourceUrl: (pkgname: string, sourceUrl: string | null) =>
