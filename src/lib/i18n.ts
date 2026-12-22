@@ -319,6 +319,8 @@ const strings = {
   "installed.updateDone": ["Paket diperbarui.", "Package updated."],
   "installed.updateFailed": ["Pembaruan gagal.", "Update failed."],
   "installed.updateAllDone": ["Pembaruan selesai", "Updates finished"],
+  "installed.more": ["Aksi lain", "More actions"],
+  "installed.upToDate": ["Sudah versi terbaru", "Up to date"],
   "installed.editSource": ["Edit URL sumber", "Edit source URL"],
   "installed.editSourceUrlTitle": ["Edit URL sumber", "Edit source URL"],
   "installed.editSourceUrlDescription": [

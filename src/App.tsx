@@ -160,7 +160,7 @@ function Shell() {
               {i18n.t("common.loading")}
             </div>
           ) : (
-            <div key={screen.kind} className="animate-fade h-full px-5 py-6">
+            <div key={screen.kind} className="animate-fade min-h-full px-5 py-6">
               {screen.kind === "home" ? (
                 <Home
                   onAnalyzed={(analysis) => setScreen({ kind: "review", analysis })}
