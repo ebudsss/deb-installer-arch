@@ -14,9 +14,10 @@ use deb_installer_core::state::{self, History, InstallRecord};
 use deb_installer_core::LaunchTarget as DebLaunchTarget;
 use deb_installer_core::{normalize, security};
 use reqwest::header::{ACCEPT, USER_AGENT as REQUEST_USER_AGENT};
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+mod update;
 use tauri::{AppHandle, Emitter, Manager};
 
 const USER_AGENT: &str = "DebInstaller/0.1.0";
@@ -799,6 +800,40 @@ struct GithubRelease {
     name: Option<String>,
     html_url: String,
     published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<update::ReleaseAsset>,
+}
+
+/// Mengambil rilis terbaru dari GitHub.
+async fn fetch_latest_release(owner: &str, repo: &str) -> Result<GithubRelease, String> {
+    let api_url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let mut request = reqwest::Client::new()
+        .get(&api_url)
+        .header(REQUEST_USER_AGENT, USER_AGENT)
+        .header(ACCEPT, "application/vnd.github+json");
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        if !token.trim().is_empty() {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Gagal terhubung ke GitHub API: {e}"))?;
+    let status = response.status();
+    if status == 403 {
+        return Err("GitHub API membatasi request. Gunakan token GitHub via env GITHUB_TOKEN untuk rate limit lebih tinggi.".to_string());
+    }
+    if status == 404 {
+        return Err("Rilis tidak ditemukan. Pastikan repositori punya GitHub Release.".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub API mengembalikan status {status}"));
+    }
+    response
+        .json()
+        .await
+        .map_err(|e| format!("Respons GitHub tidak valid: {e}"))
 }
 
 /// Memeriksa apakah versi aplikasi sudah terbaru dengan membandingkan
@@ -866,17 +901,12 @@ async fn check_update(
         .await
         .map_err(|e| format!("respons GitHub tidak valid: {e}"))?;
 
-    let latest_version_str = release.tag_name.trim_start_matches('v');
-    let latest_version = Version::parse(latest_version_str).ok();
-
-    let update_available = match (Version::parse(current_version.trim_start_matches('v')), latest_version.clone()) {
-        (Ok(current), Some(latest)) => latest > current,
-        _ => false,
-    };
+    let latest_version = release.tag_name.trim_start_matches('v').to_string();
+    let update_available = update::is_newer(&current_version, &latest_version);
 
     Ok(UpdateInfo {
         current_version: current_version.clone(),
-        latest_version: latest_version.map(|v| v.to_string()),
+        latest_version: Some(latest_version),
         release_url: Some(release.html_url),
         release_name: release.name,
         released_at: release.published_at,
@@ -966,64 +996,153 @@ async fn check_update_from_url(
     current_version: &str,
 ) -> Result<UpdateInfo, String> {
     let (owner, repo) = parse_github_release_url(url)
-        .ok_or_else(|| "Tidak bisa mem parsing URL sumber. Hanya URL GitHub yang didukung.")?;
-
-    let client = reqwest::Client::new();
-    let api_url = format!(
-        "https://api.github.com/repos/{owner}/{repo}/releases/latest",
-        owner = owner,
-        repo = repo
-    );
-
-    let mut request = client
-        .get(&api_url)
-        .header(REQUEST_USER_AGENT, USER_AGENT)
-        .header(ACCEPT, "application/vnd.github+json");
-
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-        if !token.trim().is_empty() {
-            request = request.header("Authorization", format!("Bearer {token}"));
-        }
-    }
-
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("Gagal terhubung ke GitHub API: {e}"))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        if status == 403 {
-            return Err(format!("GitHub API membatasi request. Gunakan token GitHub via env GITHUB_TOKEN untuk rate limit lebih tinggi."));
-        }
-        return Err(format!("GitHub API mengembalikan status {status}"));
-    }
-
-    let release: GithubRelease = response
-        .json()
-        .await
-        .map_err(|e| format!("Respons GitHub tidak valid: {e}"))?;
-
-    let latest_version_str = release.tag_name.trim_start_matches('v');
-    let latest_version = Version::parse(latest_version_str).ok();
-
-    let current_parsed = Version::parse(current_version.trim_start_matches('v'));
-    let update_available = match (current_parsed, latest_version.clone()) {
-        (Ok(current), Some(latest)) => latest > current,
-        _ => false,
-    };
-
-    let latest_version_str = latest_version.map(|v| v.to_string());
+        .ok_or("Tidak bisa mem-parsing URL sumber. Hanya URL GitHub yang didukung.")?;
+    let release = fetch_latest_release(&owner, &repo).await?;
+    let latest_version = release.tag_name.trim_start_matches('v').to_string();
+    let update_available = update::is_newer(current_version, &latest_version);
 
     Ok(UpdateInfo {
         current_version: current_version.to_string(),
-        latest_version: latest_version_str,
+        latest_version: Some(latest_version),
         release_url: Some(release.html_url),
         release_name: release.name,
         released_at: release.published_at,
         update_available,
         error: None,
     })
+}
+
+/// Mengunduh `url` ke `dest`, mengirim kemajuan lewat event `progress`.
+async fn download_to(app: &AppHandle, url: &str, dest: &Path, total_hint: u64) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut response = reqwest::Client::new()
+        .get(url)
+        .header(REQUEST_USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengunduh: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Unduhan gagal: status {}", response.status()));
+    }
+    let total = response.content_length().unwrap_or(total_hint);
+    let tmp = dest.with_extension("part");
+    let mut file = std::fs::File::create(&tmp).map_err(err)?;
+    let mut done: u64 = 0;
+    let mut last_pct = u64::MAX;
+    let result: Result<(), String> = async {
+        while let Some(chunk) = response.chunk().await.map_err(|e| format!("Unduhan terputus: {e}"))? {
+            file.write_all(&chunk).map_err(err)?;
+            done += chunk.len() as u64;
+            if total > 0 {
+                let pct = done * 100 / total;
+                if pct != last_pct {
+                    last_pct = pct;
+                    let _ = app.emit(
+                        "progress",
+                        Progress {
+                            stage: "download".into(),
+                            message: format!("Mengunduh pembaruan… {pct}%"),
+                        },
+                    );
+                }
+            }
+        }
+        file.flush().map_err(err)
+    }
+    .await;
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, dest).map_err(err)
+}
+
+/// Memperbarui paket terpasang: ambil rilis terbaru dari `source_url`,
+/// unduh aset yang cocok, konversi, lalu pasang. Riwayat (termasuk
+/// `source_url`) diperbarui oleh langkah konversi.
+#[tauri::command]
+async fn update_package(app: AppHandle, pkgname: String) -> Result<InstallOutcome, String> {
+    let history = History::load(&state::default_history_path()).map_err(err)?;
+    let record = history
+        .find(&pkgname)
+        .ok_or("Paket tidak ditemukan di riwayat")?
+        .clone();
+    if !record.is_installed() {
+        return Err("Paket tidak sedang terpasang".to_string());
+    }
+    let source_url = record
+        .source_url
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .ok_or("Tidak ada URL sumber yang disimpan untuk paket ini")?;
+    let (owner, repo) = parse_github_release_url(&source_url)
+        .ok_or("Hanya URL GitHub yang didukung untuk pembaruan")?;
+
+    let emit = |message: String| {
+        let _ = app.emit(
+            "progress",
+            Progress {
+                stage: "download".into(),
+                message,
+            },
+        );
+    };
+
+    emit("Memeriksa rilis terbaru…".into());
+    let release = fetch_latest_release(&owner, &repo).await?;
+    let latest = release.tag_name.trim_start_matches('v').to_string();
+    if !update::is_newer(&record.deb_version, &latest) {
+        return Err(format!(
+            "{pkgname} sudah versi terbaru ({})",
+            record.deb_version
+        ));
+    }
+
+    let previous = update::SourceKind::from_path(&record.deb_path);
+    let asset = update::pick_asset(&release.assets, previous, std::env::consts::ARCH, is_supported_path)
+        .ok_or_else(|| {
+            format!(
+                "Rilis {latest} tidak punya berkas .deb atau arsip tar untuk {}",
+                std::env::consts::ARCH
+            )
+        })?
+        .clone();
+    if !update::is_trusted_download_url(&asset.browser_download_url) {
+        return Err("URL unduhan tidak tepercaya; hanya github.com via HTTPS".to_string());
+    }
+    let file_name = update::safe_file_name(&asset.name).ok_or("Nama aset tidak valid")?;
+
+    let download_dir = state::default_cache_dir().join("downloads").join(&pkgname);
+    std::fs::create_dir_all(&download_dir).map_err(err)?;
+    let dest = download_dir.join(&file_name);
+    emit(format!("Mengunduh {file_name}…"));
+    download_to(&app, &asset.browser_download_url, &dest, asset.size).await?;
+
+    let built = build_package(
+        app.clone(),
+        BuildRequest {
+            path: dest.to_string_lossy().to_string(),
+            output_dir: None,
+            include_install_script: true,
+            compression_level: default_level(),
+            keep_staging: false,
+            source_url: Some(source_url),
+        },
+    )
+    .await;
+    let built = match built {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e);
+        }
+    };
+
+    let keep = load_settings_inner().keep_packages;
+    let outcome = install_package(app, built.package_path.to_string_lossy().to_string(), Some(keep)).await;
+    let _ = std::fs::remove_file(&dest);
+    outcome
 }
 
 #[cfg(test)]
@@ -1180,6 +1299,7 @@ pub fn run() {
             delete_record,
             check_update,
             check_package_updates,
+            update_package,
             update_source_url
         ])
         .run(tauri::generate_context!())

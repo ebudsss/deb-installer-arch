@@ -209,6 +209,8 @@ export const api = {
     invoke<UpdateInfo>("check_update", { currentVersion, releaseUrl }),
   checkPackageUpdates: (packages: string[]) =>
     invoke<PackageUpdateInfo[]>("check_package_updates", { packages }),
+  updatePackage: (pkgname: string) =>
+    invoke<InstallOutcome>("update_package", { pkgname }),
   updateSourceUrl: (pkgname: string, sourceUrl: string | null) =>
     invoke<void>("update_source_url", { pkgname, sourceUrl }),
 };

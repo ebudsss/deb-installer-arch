@@ -313,6 +313,12 @@ const strings = {
   "installed.updateAvailable": ["Update tersedia", "Update available"],
   "installed.noUpdateFound": ["Tidak ada update", "No update found"],
   "installed.updateFound": ["Update tersedia", "Update found"],
+  "installed.updateTo": ["Update ke", "Update to"],
+  "installed.updateAll": ["Update semua", "Update all"],
+  "installed.updating": ["Memperbarui…", "Updating…"],
+  "installed.updateDone": ["Paket diperbarui.", "Package updated."],
+  "installed.updateFailed": ["Pembaruan gagal.", "Update failed."],
+  "installed.updateAllDone": ["Pembaruan selesai", "Updates finished"],
   "installed.editSource": ["Edit URL sumber", "Edit source URL"],
   "installed.editSourceUrlTitle": ["Edit URL sumber", "Edit source URL"],
   "installed.editSourceUrlDescription": [

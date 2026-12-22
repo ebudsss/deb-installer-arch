@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import brandSymbol from "../assets/brand-symbol.png";
 import { api, type InstalledEntry, type PackageUpdateInfo } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -57,6 +58,17 @@ export function Installed({
     new Map()
   );
   const [checkingUpdates, setCheckingUpdates] = useState<Set<string>>(new Set());
+  const [updating, setUpdating] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState("");
+
+  useEffect(() => {
+    const pending = listen<{ message: string }>("progress", (event) =>
+      setUpdateStatus(event.payload.message),
+    );
+    return () => {
+      void pending.then((off) => off());
+    };
+  }, []);
 
   const reload = useCallback(() => {
     api
@@ -96,6 +108,14 @@ export function Installed({
       );
     });
   }, [records, query, filter]);
+
+  const pendingUpdates = useMemo(
+    () =>
+      visible
+        .filter((r) => isInstalled(r) && updateCheckResults.get(r.pkgname)?.update_available)
+        .map((r) => r.pkgname),
+    [visible, updateCheckResults],
+  );
 
   const checkableSources = useMemo(
     () => visible.filter((record) => record.source_url && record.source_url.trim() !== "").length,
@@ -149,6 +169,44 @@ export function Installed({
     } finally {
       setSavingSource(false);
     }
+  }
+
+  /** Satu pembaruan; mengembalikan true bila paket berhasil terpasang ulang. */
+  async function runUpdate(pkgname: string): Promise<boolean> {
+    setUpdating(pkgname);
+    setUpdateStatus("");
+    try {
+      const outcome = await api.updatePackage(pkgname);
+      if (!outcome.success) {
+        onError(`${pkgname}: ${outcome.diagnosis_message ?? t("installed.updateFailed")}`);
+        return false;
+      }
+      setUpdateCheckResults((prev) => {
+        const next = new Map(prev);
+        next.delete(pkgname);
+        return next;
+      });
+      return true;
+    } catch (e) {
+      onError(`${pkgname}: ${String(e)}`);
+      return false;
+    } finally {
+      setUpdating(null);
+      setUpdateStatus("");
+      reload();
+    }
+  }
+
+  async function updateOne(pkgname: string) {
+    if (await runUpdate(pkgname)) toast.success(t("installed.updateDone"));
+  }
+
+  async function updateAll() {
+    // Berurutan: tiap pembaruan memanggil pkexec dan menulis riwayat.
+    for (const pkgname of pendingUpdates) {
+      if (!(await runUpdate(pkgname))) break;
+    }
+    toast.success(t("installed.updateAllDone"));
   }
 
   async function checkUpdatesForVisible() {
@@ -307,6 +365,17 @@ export function Installed({
               />
               {checkingUpdates.size > 0 ? t("installed.checking") : t("installed.checkUpdates")}
             </Button>
+            {pendingUpdates.length > 0 ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void updateAll()}
+                disabled={updating !== null}
+              >
+                <IconRefresh size={13} className={updating !== null ? "animate-spin" : undefined} />
+                {`${t("installed.updateAll")} (${pendingUpdates.length})`}
+              </Button>
+            ) : null}
             <IconButton label={t("common.refresh")} onClick={reload}>
               <IconRefresh size={14} />
             </IconButton>
@@ -420,18 +489,27 @@ export function Installed({
                               </span>
                             ) : null}
                             {!checkingUpdates.has(record.pkgname) && updateCheckResults.has(record.pkgname) ? (
-                              <span className="flex max-w-[10rem] min-w-0 items-center gap-1">
+                              <span className="flex max-w-[14rem] min-w-0 items-center gap-1">
                                 {(() => {
                                   const info = updateCheckResults.get(record.pkgname);
                                   if (!info) return null;
                                   if (info.update_available) {
                                     return (
-                                      <>
-                                        <IconCheck size={12} className="shrink-0 text-[var(--success)]" />
-                                        <span className="truncate text-[10.5px] text-[var(--success)]">
-                                          {t("installed.updateAvailable")}
-                                        </span>
-                                      </>
+                                      <Button
+                                        variant="primary"
+                                        size="sm"
+                                        onClick={() => void updateOne(record.pkgname)}
+                                        disabled={updating !== null || !installed}
+                                        title={updating === record.pkgname ? updateStatus : undefined}
+                                      >
+                                        <IconRefresh
+                                          size={12}
+                                          className={updating === record.pkgname ? "animate-spin" : undefined}
+                                        />
+                                        {updating === record.pkgname
+                                          ? updateStatus || t("installed.updating")
+                                          : `${t("installed.updateTo")} ${info.latest_version ?? ""}`}
+                                      </Button>
                                     );
                                   }
                                   if (info.error) {
